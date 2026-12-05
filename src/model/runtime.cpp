@@ -20,6 +20,8 @@ namespace qwengine::model {
 namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
+// Covers draft-head allocation, loader staging, CUDA graphs and library scratch.
+constexpr std::uint64_t kRuntimeHeadroom = 1ull << 30;
 
 }  // namespace
 
@@ -37,6 +39,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         throw std::invalid_argument("max_context exceeds model max_position_embeddings (" +
                                     std::to_string(config_.max_positions) + ")");
     }
+    if (options_.cpu_expert_layers > dims::kLayers) {
+        throw std::invalid_argument("cpu_expert_layers must be in [0,40]");
+    }
 
     CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost));
     int least_prio = 0, greatest_prio = 0;
@@ -49,18 +54,41 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     const bool has_dflash = !options_.dflash_dir.empty();
     if (has_dflash) options_.mtp = false;
 
+    StateOptions sopt;
+    sopt.max_context = options_.max_context;
+    sopt.kv_format   = options_.kv;
+    sopt.has_mtp     = options_.mtp;
+    sopt.has_dflash  = has_dflash;
+
+    WorkspaceOptions wsopt;
+    wsopt.max_tokens = options_.prefill_chunk;
+    wsopt.logit_rows = options_.logit_rows;
+    const auto page = std::uint64_t(kernels::kQsaKvPageTokens);
+    const auto capacity = (std::uint64_t(options_.max_context) + page - 1) / page * page;
+    wsopt.max_blocks = static_cast<std::int32_t>((capacity + 3) / 4);
+    wsopt.dense_bf16 = options_.dense_bf16;
+    wsopt.has_dflash = has_dflash;
+
     try {
+        if (has_dflash) {
+            dflash_weights_ =
+                DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
+        }
         SafetensorsModel sf(options_.model_dir);
         WeightsOptions wopt;
         wopt.dense_bf16       = options_.dense_bf16;
         wopt.load_mtp_experts = options_.mtp;
         wopt.read_threads     = options_.read_threads;
-        weights_              = ModelWeights::load(sf, stream_, wopt);
-
-        if (has_dflash) {
-            dflash_weights_ =
-                DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
+        wopt.cpu_expert_layers = options_.cpu_expert_layers;
+        if (options_.vram_budget_bytes != 0) {
+            const auto reserved = ModelState::device_bytes(sopt) +
+                WorkspaceBuffer::device_bytes(wsopt) + dflash_weights_.vram_bytes() + kRuntimeHeadroom;
+            if (reserved >= options_.vram_budget_bytes) {
+                throw StartupError("GPU budget cannot hold cache/workspace and runtime headroom; lower --ctx / --prefill-chunk or raise --vram-budget-mib");
+            }
+            wopt.gpu_weight_budget_bytes = options_.vram_budget_bytes - reserved;
         }
+        weights_              = ModelWeights::load(sf, stream_, wopt);
 
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
@@ -114,19 +142,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
-        StateOptions sopt;
-        sopt.max_context = options_.max_context;
-        sopt.kv_format   = options_.kv;
-        sopt.has_mtp     = options_.mtp;
-        sopt.has_dflash  = has_dflash;
         state_           = std::make_unique<ModelState>(sopt);
-
-        WorkspaceOptions wsopt;
-        wsopt.max_tokens = options_.prefill_chunk;
-        wsopt.logit_rows = options_.logit_rows;
-        wsopt.max_blocks = (state_->capacity() + 3) / 4;
-        wsopt.dense_bf16 = options_.dense_bf16;
-        wsopt.has_dflash = has_dflash;
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -142,9 +158,18 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         std::size_t free_vram = 0, total_vram = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
         const std::uint64_t ple_total_bytes = ple_store_->table_bytes();
+        const auto resident_bytes = weights_.vram_bytes() + dflash_weights_.vram_bytes() +
+            state_->bytes() + workspace_->bytes() + kRuntimeHeadroom;
+        const bool ple_fits_budget = options_.vram_budget_bytes == 0 ||
+            (resident_bytes <= options_.vram_budget_bytes &&
+             ple_total_bytes <= options_.vram_budget_bytes - resident_bytes);
+        if (force_ple_vram == 1 && !ple_fits_budget) {
+            throw StartupError("QWENGINE_PLE_VRAM=1 exceeds --vram-budget-mib; keep PLE in system RAM or raise the budget");
+        }
         const bool load_ple_vram =
-            (force_ple_vram == 1) ||
-            (force_ple_vram != 0 && free_vram >= ple_total_bytes + (2ULL << 30));
+            ple_fits_budget && (weights_.experts_host_bytes() == 0 || force_ple_vram == 1) &&
+            ((force_ple_vram == 1) ||
+            (force_ple_vram != 0 && free_vram >= ple_total_bytes + (2ULL << 30)));
 
         if (load_ple_vram) {
             const auto t_ple = std::chrono::steady_clock::now();
@@ -196,9 +221,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         input_staging_ = std::make_unique<PinnedHostBuffer>(
             sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
     } catch (const std::exception& e) {
+        for (auto* stream : {&aux_stream_, &bg_stream_, &stream_}) {
+            cudaStreamSynchronize(*stream);
+            cudaStreamDestroy(*stream);
+            *stream = nullptr;
+        }
         const std::string what = e.what();
-        if (what.find("out of memory") != std::string::npos ||
-            what.find("cudaMalloc") != std::string::npos) {
+        if (what.find("cudaHostAlloc") == std::string::npos &&
+            (what.find("out of memory") != std::string::npos ||
+             what.find("cudaMalloc") != std::string::npos)) {
             throw StartupError("not enough GPU memory for qwengine (" + what +
                                "); stop other GPU processes or lower --ctx / --prefill-chunk");
         }

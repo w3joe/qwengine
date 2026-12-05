@@ -74,6 +74,31 @@ cmake --build build -j
 ctest --preset dev --output-on-failure
 ```
 
+## Experimental 16 GB GPU offloading
+
+The shared CLI supports `--vram-budget-mib` to place main-layer expert banks in CUDA-mapped,
+pinned system RAM when they exceed a GPU allocation planning budget. The planner accounts for
+dense/MTP weights, cache and workspace, and reserves 1 GiB for loader staging, draft heads,
+CUDA graphs and library allocations. This is a planning target, and applications should measure
+peak GPU memory on their hardware. `--cpu-expert-layers N` sets a minimum of 0–40 main-layer
+banks in system RAM and can also be used independently. MTP experts stay on the GPU.
+
+An initial 16 GB RTX 5080 profile uses a 14 GiB planning budget and a 32K context.
+
+```bash
+./build/apps/qwengine-serve --model-dir /path/to/qwen4-nvfp4 \
+  --vram-budget-mib 14336 --ctx 32768 --prefill-chunk 512 \
+  --dense fp8 --kv k8v8 --spec none
+```
+
+Offloaded experts use their original NVFP4 bytes through the existing decode and prefill
+kernels. Their mapped addresses remain stable for CUDA graph replay. Token embeddings and
+the PLE table use host memory in this profile. `--stats` and benchmark JSON distinguish
+GPU expert bytes from mapped host expert bytes. System RAM must accommodate the offloaded
+banks and PLE lookups, and PCIe access can limit throughput. The first implementation uses
+whole-layer placement. It requires validation on a discrete RTX 5080. GPU expert caching and
+KV-cache offloading are further work, particularly for the full 1M context.
+
 ## Download Checkpoint
 
 ```bash

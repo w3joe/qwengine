@@ -42,6 +42,8 @@ struct RuntimeOptions {
     bool dflash_use_draft_head       = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+    std::uint32_t cpu_expert_layers = 0;
+    std::uint64_t vram_budget_bytes = 0;
 };
 
 struct PrefillHooks {

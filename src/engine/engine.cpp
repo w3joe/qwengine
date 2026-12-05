@@ -316,6 +316,8 @@ void Engine::Impl::start_runtime() {
     ro.dense_bf16   = options.dense_bf16;
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
+    ro.cpu_expert_layers = options.cpu_expert_layers;
+    ro.vram_budget_bytes = std::uint64_t(options.vram_budget_mib) << 20;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -354,6 +356,7 @@ void Engine::Impl::start_runtime() {
     memory.dense_weight_bytes   =
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
+    memory.host_expert_bytes    = rt_->weights().experts_host_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
     memory.host_embed_bytes     = rt_->weights().host_bytes();

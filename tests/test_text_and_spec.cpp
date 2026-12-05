@@ -1,6 +1,7 @@
 // Host unit tests for Qwen4 frontend (chat template, tokenizer, reasoning/tool-call output
 // session), speculation controller widths, and CLI option parsing.
 #include "engine/speculation.h"
+#include "model/expert_placement.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
 #include "text/frontend.h"
@@ -8,6 +9,7 @@
 
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,9 +34,10 @@ void test_reasoning_effort_and_cli() {
     require(reasoning_effort_name(ReasoningEffort::None) == "off", "name off");
 
     EngineOptions opts;
-    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192"};
+    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192",
+                          "--cpu-expert-layers", "20", "--vram-budget-mib", "14336"};
     int i = 0;
-    while (i < 6) {
+    while (i < static_cast<int>(std::size(argv))) {
         std::string_view arg = argv[i++];
         auto val = [&](const char*) { return argv[i++]; };
         require(serve::parse_engine_flag(arg, val, opts), "parse_engine_flag");
@@ -42,7 +45,35 @@ void test_reasoning_effort_and_cli() {
     serve::validate_engine_options(opts);
     require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
             "parsed EngineOptions");
+    require(opts.cpu_expert_layers == 20 && opts.vram_budget_mib == 14336, "parsed offload options");
+    opts.cpu_expert_layers = 41;
+    bool rejected = false;
+    try { serve::validate_engine_options(opts); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "reject more than 40 offloaded expert layers");
     std::cout << "  reasoning_effort & cli_common ok\n";
+}
+
+void test_expert_placement() {
+    constexpr std::uint64_t layer_bytes = (432ull << 20) + 3 * 1024;
+    constexpr std::uint64_t dense_bytes = 2ull << 30;
+    require(model::gpu_expert_layer_count(0, layer_bytes, dense_bytes, 0) == 40,
+            "default placement keeps every main layer on GPU");
+    require(model::gpu_expert_layer_count(20, layer_bytes, dense_bytes, 0) == 20,
+            "manual CPU placement");
+    require(model::gpu_expert_layer_count(40, layer_bytes, dense_bytes, 0) == 0,
+            "all main experts may be offloaded");
+    require(model::gpu_expert_layer_count(0, layer_bytes, dense_bytes, 6ull << 30) == 9,
+            "budget rounds down to whole expert layers");
+    require(model::gpu_expert_layer_count(35, layer_bytes, dense_bytes, 6ull << 30) == 5,
+            "budget preserves the manual offload minimum");
+    require(model::gpu_expert_layer_count(0, layer_bytes, dense_bytes, dense_bytes) == 0,
+            "exact fixed-weight budget offloads all main layers");
+    bool rejected = false;
+    try { (void)model::gpu_expert_layer_count(0, layer_bytes, dense_bytes, dense_bytes - 1); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "reject insufficient budget without unsigned underflow");
+    std::cout << "  expert placement budget and boundaries ok\n";
 }
 
 void test_speculation_controller() {
@@ -133,6 +164,7 @@ void test_qwen4_frontend_if_present() {
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
+    test_expert_placement();
     test_speculation_controller();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";

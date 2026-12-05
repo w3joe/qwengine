@@ -57,6 +57,10 @@ int main(int argc, char** argv) {
                      load.model_name, load.load_seconds,
                      double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,
                      double(memory.state_bytes + memory.workspace_bytes) / kGiB);
+        if (memory.host_expert_bytes != 0) {
+            logger->info("CUDA-mapped experts in system RAM: {:.2f} GiB",
+                         double(memory.host_expert_bytes) / kGiB);
+        }
 
         using Clock          = std::chrono::steady_clock;
         const auto warmup_t0 = Clock::now();

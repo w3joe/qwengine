@@ -166,6 +166,7 @@ void print_summary(const qwengine::GenerationResult& result,
     print_metric("ple lookups", std::to_string(stats.ple_lookups));
     print_metric("dense weights (vram)", format_gib(memory.dense_weight_bytes));
     print_metric("nvfp4 experts (vram)", format_gib(memory.expert_weight_bytes));
+    print_metric("nvfp4 experts (ram)", format_gib(memory.host_expert_bytes));
     print_metric("state+kv (vram)", format_gib(memory.state_bytes));
     print_metric("workspace (vram)", format_gib(memory.workspace_bytes));
     print_metric("host embedding (ram)", format_gib(memory.host_embed_bytes));

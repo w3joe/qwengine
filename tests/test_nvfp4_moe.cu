@@ -2,6 +2,7 @@
 // startup FP8-row / NVFP4 expert quantization against FP64 CPU reference oracles.
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/model_dims.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -14,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -287,6 +289,31 @@ void test_nvfp4_moe_decode_and_prefill() {
 
     run_case(1, true);
     run_case(4, true);
+    run_case(8, true);
+    run_case(35, false);
+
+    // Re-run both kernel paths against mapped RAM with the same FP64 oracle.
+    auto mapped_copy = [](const void* data, std::size_t bytes) {
+        MappedHostBuffer region(bytes);
+        std::memcpy(region.data(), data, bytes);
+        return region;
+    };
+    auto host_w13 = mapped_copy(h_w13.data(), w13_bytes);
+    auto host_w13_scale = mapped_copy(h_w13_s.data(), w13_scale_bytes);
+    auto host_w2 = mapped_copy(h_w2.data(), w2_bytes);
+    auto host_w2_scale = mapped_copy(h_w2_s.data(), w2_scale_bytes);
+    auto host_gate_factor = mapped_copy(h_gfac.data(), kE * sizeof(float));
+    auto host_up_factor = mapped_copy(h_ufac.data(), kE * sizeof(float));
+    auto host_down_factor = mapped_copy(h_dfac.data(), kE * sizeof(float));
+    exp.w13 = static_cast<const uint8_t*>(host_w13.device_ptr());
+    exp.w13_scale = static_cast<const uint8_t*>(host_w13_scale.device_ptr());
+    exp.w2 = static_cast<const uint8_t*>(host_w2.device_ptr());
+    exp.w2_scale = static_cast<const uint8_t*>(host_w2_scale.device_ptr());
+    exp.w13_gate_factor = static_cast<const float*>(host_gate_factor.device_ptr());
+    exp.w13_up_factor = static_cast<const float*>(host_up_factor.device_ptr());
+    exp.w2_factor = static_cast<const float*>(host_down_factor.device_ptr());
+    std::cout << "  mapped-host experts\n";
+    run_case(1, true);
     run_case(8, true);
     run_case(35, false);
 }
