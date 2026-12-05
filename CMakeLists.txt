@@ -1,14 +1,14 @@
 # Modified for qwengine from cinference:CMakeLists.txt @ 383e5db. See NOTICE.
 cmake_minimum_required(VERSION 3.28)
 
-# qwengine is compiled only for sm_120a (RTX 5090). Set and validate the
-# architecture before CUDA compiler detection.
+# Allow an experimental native SM121a build for the Dell GB10 alongside
+# the upstream SM120a target. Validate before CUDA compiler detection.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build")
 endif()
-if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
+if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
   message(FATAL_ERROR
-    "qwengine supports only CMAKE_CUDA_ARCHITECTURES=120a; got "
+    "qwengine experimental GB10 build supports 120a and 121a; got "
     "'${CMAKE_CUDA_ARCHITECTURES}'")
 endif()
 
