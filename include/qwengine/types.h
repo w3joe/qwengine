@@ -94,6 +94,10 @@ struct EngineOptions {
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;
+    // Minimum number of main-layer expert banks placed in CUDA-mapped system RAM.
+    std::uint32_t cpu_expert_layers = 0;
+    // GPU allocation planning budget including state/workspace and runtime headroom; 0 = unset.
+    std::uint32_t vram_budget_mib = 0;
 };
 
 enum class SamplingMode : std::uint8_t {
@@ -488,9 +492,11 @@ struct MemorySummary {
     std::size_t workspace_bytes      = 0;
     std::size_t host_embed_bytes     = 0;
     std::size_t ple_table_bytes      = 0;
+    // Staging and snapshot buffers. Embedding and expert banks have separate counters.
     std::size_t host_pinned_bytes    = 0;
     std::uint32_t snapshot_slots     = 0;
     std::uint32_t snapshot_occupied  = 0;
+    std::size_t host_expert_bytes    = 0;
 };
 
 // Monotonic counters plus derived rates since engine start (consumers diff two snapshots for

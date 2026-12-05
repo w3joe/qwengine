@@ -1,4 +1,5 @@
 #include "model/weights.h"
+#include "model/expert_placement.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -273,12 +274,21 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     }
 
     // Allocate device buffers for dense weights and routed experts.
-    w.dense_ = DeviceBuffer(align_up_u64(b.dense_cur));
-    if (options.dense_bf16 && b.bf16_cur > 0) {
-        w.bf16_ = DeviceBuffer(align_up_u64(b.bf16_cur));
+    const auto dense_bytes = align_up_u64(b.dense_cur);
+    const auto bf16_bytes = options.dense_bf16 ? align_up_u64(b.bf16_cur) : 0;
+    const auto mtp_bytes = has_mtp ? ExpertLayerBytes::kTotal : 0;
+    const auto gpu_layers = gpu_expert_layer_count(
+        options.cpu_expert_layers, ExpertLayerBytes::kTotal,
+        dense_bytes + bf16_bytes + mtp_bytes, options.gpu_weight_budget_bytes);
+    const auto cpu_layers = std::uint32_t(kLayers) - gpu_layers;
+    if (cpu_layers > 0) {
+        // Allocate and populate pinned host pages before committing the large GPU banks.
+        w.host_experts_ = MappedHostBuffer(std::uint64_t(cpu_layers) * ExpertLayerBytes::kTotal);
     }
-    const std::uint64_t total_expert_layers = std::uint64_t(kLayers) + (has_mtp ? 1u : 0u);
-    w.experts_ = DeviceBuffer(total_expert_layers * ExpertLayerBytes::kTotal);
+    w.dense_ = DeviceBuffer(dense_bytes);
+    w.bf16_ = DeviceBuffer(bf16_bytes);
+    w.experts_ = DeviceBuffer(std::uint64_t(gpu_layers) * ExpertLayerBytes::kTotal + mtp_bytes);
+    spdlog::info("expert placement: {} GPU layers, {} CUDA-mapped host layers", gpu_layers, cpu_layers);
 
     auto* d_base   = static_cast<std::uint8_t*>(w.dense_.p);
     auto* d16_base = static_cast<std::uint8_t*>(w.bf16_.p);
@@ -390,7 +400,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         std::size_t free_vram = 0, total_vram = 0;
         const bool can_vram =
             (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
-            (free_vram >= expect_bytes + (4ull << 30));
+            (free_vram >= expect_bytes + (4ull << 30)) &&
+            cpu_layers == 0 && options.gpu_weight_budget_bytes == 0;
         if (can_vram) {
             w.embed_dev_ = DeviceBuffer(expect_bytes);
             auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);
@@ -498,13 +509,22 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             for (auto& th : pool) th.join();
             if (err) std::rethrow_exception(err);
 
-            std::uint8_t* d_layer = d_exps + std::uint64_t(l) * ExpertLayerBytes::kTotal;
-            CUDA_CHECK(cudaMemcpyAsync(d_layer, h_layer, ExpertLayerBytes::kTotal,
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            w.layers_[std::size_t(l)].experts = bind_experts(d_layer);
+            std::uint8_t* d_layer = nullptr;
+            if (std::uint32_t(l) < gpu_layers) {
+                d_layer = d_exps + std::uint64_t(l) * ExpertLayerBytes::kTotal;
+                CUDA_CHECK(cudaMemcpyAsync(d_layer, h_layer, ExpertLayerBytes::kTotal,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                h2d_bytes += ExpertLayerBytes::kTotal;
+                w.layers_[std::size_t(l)].experts = bind_experts(d_layer);
+            } else {
+                const auto offset = std::uint64_t(std::uint32_t(l) - gpu_layers) * ExpertLayerBytes::kTotal;
+                std::memcpy(static_cast<std::uint8_t*>(w.host_experts_.data()) + offset,
+                            h_layer, ExpertLayerBytes::kTotal);
+                d_layer = static_cast<std::uint8_t*>(w.host_experts_.device_ptr()) + offset;
+                w.layers_[std::size_t(l)].experts = bind_experts(d_layer);
+            }
             bytes_read += layer_read.load();
-            h2d_bytes += ExpertLayerBytes::kTotal;
         }
     }
 
@@ -512,7 +532,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints).
     if (has_mtp) {
         auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) +
-                      std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
+            std::uint64_t(gpu_layers) * ExpertLayerBytes::kTotal;
         if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {
             constexpr int kBatch = 32;
             {
@@ -674,7 +694,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.bytes_read   = bytes_read;
     w.stats_.h2d_bytes    = h2d_bytes;
     w.stats_.dense_vram   = w.dense_.bytes + w.bf16_.bytes;
-    w.stats_.experts_vram = std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
+    w.stats_.experts_vram = std::uint64_t(gpu_layers) * ExpertLayerBytes::kTotal;
+    w.stats_.experts_host = w.host_experts_.size();
     w.stats_.mtp_vram     = has_mtp ? ExpertLayerBytes::kTotal : 0;
 
     spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
@@ -684,6 +705,9 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                  double(w.stats_.mtp_vram) / double(1ull << 30),
                  double(w.embed_dev_.bytes ? w.embed_dev_.bytes : w.embed_.size()) / double(1ull << 30),
                  w.embed_dev_.bytes ? "vram" : "host");
+    if (cpu_layers > 0) {
+        spdlog::info("mapped expert banks: {:.2f} GiB system RAM", double(w.stats_.experts_host) / double(1ull << 30));
+    }
     return w;
 }
 

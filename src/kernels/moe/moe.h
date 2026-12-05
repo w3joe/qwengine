@@ -10,7 +10,7 @@
 //   y[t] = sum_k w_k * down_{e_k}(silu(gate_{e_k} x) * (up_{e_k} x)) + y_shared[t]
 //   X[t][s] += inj[t][s] * y[t]                       (4-stream GR residual write)
 //
-// NVFP4 expert weight storage (per layer, 100% GPU-resident):
+// NVFP4 expert weight storage (per layer, GPU-resident or CUDA-mapped system RAM):
 //   w13           u8   [256][1024][1024]  interleaved: row 2i = gate i, row 2i+1 = up i (E2M1x2)
 //   w13_scale     u8   [256][1024][128]   E4M3 block scales per 16 elements
 //   w13_gate_fac  f32  [256]              gate_proj.weight_scale_2 per expert

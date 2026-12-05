@@ -1,5 +1,6 @@
 // Number parsing adapted from cinference:src/serve/serve_options.cpp @ 383e5db. See NOTICE.
 #include "serve/cli_common.h"
+#include "core/model_dims.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -103,6 +104,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.kv_cache = parse_kv_storage(value("--kv"));
     } else if (arg == "--dense") {
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
+    } else if (arg == "--cpu-expert-layers") {
+        options.cpu_expert_layers = parse_u32(value("--cpu-expert-layers"), "cpu-expert-layers");
+    } else if (arg == "--vram-budget-mib") {
+        options.vram_budget_mib = parse_u32(value("--vram-budget-mib"), "vram-budget-mib");
     } else if (arg == "--no-cuda-graph") {
         options.use_cuda_graph = false;
     } else if (arg == "--read-threads") {
@@ -155,6 +160,9 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.cpu_expert_layers > dims::kLayers) {
+        throw std::invalid_argument("--cpu-expert-layers must be in [0,40]");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -166,6 +174,8 @@ std::string engine_flags_usage() {
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
+           "  --cpu-expert-layers N     minimum main expert layers in mapped system RAM (0..40)\n"
+           "  --vram-budget-mib N       plan GPU allocations within N MiB, reserving 1 GiB headroom\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"

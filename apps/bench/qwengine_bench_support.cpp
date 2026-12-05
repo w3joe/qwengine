@@ -436,6 +436,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"use_cuda_graph\": " << (env.engine.use_cuda_graph ? "true" : "false") << ",\n"
         << "    \"dense_weight_bytes\": " << env.memory.dense_weight_bytes << ",\n"
         << "    \"expert_weight_bytes\": " << env.memory.expert_weight_bytes << ",\n"
+        << "    \"host_expert_bytes\": " << env.memory.host_expert_bytes << ",\n"
         << "    \"state_bytes\": " << env.memory.state_bytes << ",\n"
         << "    \"workspace_bytes\": " << env.memory.workspace_bytes << ",\n"
         << "    \"repetitions\": " << env.repetitions << ",\n"

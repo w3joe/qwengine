@@ -1,11 +1,12 @@
 #pragma once
 
-// Device-resident weights of Qwen4-35B-A3B loaded directly from a Hugging Face safetensors
+// GPU and optional CUDA-mapped host weights loaded directly from a Hugging Face safetensors
 // directory (RadixArk/Qwen4-35B-A3B-NVFP4):
 //   - Dense weights (40 layers + final mixer + PLE dense + lm_head + MTP dense): quantized from
 //     BF16 to FP8-E4M3 row-scaled on GPU during load (~2.32 GB VRAM), with optional BF16 copies.
 //   - Routed experts (40 layers x 256 experts): loaded verbatim in NVFP4 (group_size=16,
 //     interleaved gate|up rows + separate gate/up/down weight_scale_2, ~18.12 GB VRAM).
+//     Main-layer banks may be placed in pinned system RAM using the same kernel layout.
 //   - MTP routed experts (256 BF16 experts): quantized on GPU to NVFP4 during load (~0.45 GB VRAM).
 //   - Token embedding (248320 x 2048 BF16, 1.02 GB): host-mapped pinned memory (zero VRAM).
 
@@ -122,6 +123,9 @@ struct WeightsOptions {
     bool dense_bf16       = false;
     bool load_mtp_experts = true;
     int read_threads      = 8;
+    std::uint32_t cpu_expert_layers = 0;
+    // Remaining weight budget after the runtime reserves cache, workspace and headroom.
+    std::uint64_t gpu_weight_budget_bytes = 0;
 };
 
 struct WeightsLoadStats {
@@ -130,6 +134,7 @@ struct WeightsLoadStats {
     std::uint64_t h2d_bytes      = 0;
     std::uint64_t dense_vram     = 0;
     std::uint64_t experts_vram   = 0;
+    std::uint64_t experts_host   = 0;
     std::uint64_t mtp_vram       = 0;
 };
 
@@ -161,6 +166,7 @@ public:
         return dense_.bytes + bf16_.bytes + draft_.bytes;
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
+    [[nodiscard]] std::uint64_t experts_host_bytes() const noexcept { return host_experts_.size(); }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
         return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes;
     }
@@ -171,6 +177,7 @@ private:
     DeviceBuffer dense_;
     DeviceBuffer bf16_;
     DeviceBuffer experts_;  // 40 main layers (+ optional MTP layer) NVFP4 experts
+    MappedHostBuffer host_experts_;  // Main-layer banks offloaded verbatim to pinned RAM.
     DeviceBuffer embed_dev_;
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};
